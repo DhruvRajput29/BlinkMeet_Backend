@@ -50,17 +50,29 @@ function getTransporter() {
 
   const transportOptions = smtpHost
     ? {
+        pool: true,
+        maxConnections: 3,
         host: smtpHost,
         port: smtpPort,
         secure:
           process.env.SMTP_SECURE === "true" || smtpPort === 465,
+        family: 4,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
         auth: {
           user: smtpUser,
           pass: smtpPass,
         },
       }
     : {
+        pool: true,
+        maxConnections: 3,
         service: process.env.EMAIL_SERVICE || "gmail",
+        family: 4,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
         auth: {
           user: smtpUser,
           pass: smtpPass,
@@ -98,11 +110,13 @@ export async function sendMail({ to, subject, text, html }) {
     };
   }
 
+  const fromAddress = from.includes("<") ? from : `BlinkMeet <${from}>`;
+
   try {
     const transporter = getTransporter();
 
     const info = await transporter.sendMail({
-      from: `BlinkMeet <${from}>`,
+      from: fromAddress,
       to,
       subject,
       text,
