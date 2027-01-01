@@ -1,6 +1,7 @@
 
 import dns from "node:dns/promises";
 import nodemailer from "nodemailer";
+import { OAuth2Client } from "google-auth-library";
 
 let cachedTransporter = null;
 let cachedConfigKey = null;
@@ -125,6 +126,72 @@ function isUndeliverableSmtpError(error) {
   );
 }
 
+async function sendViaGmailApi({
+  clientId,
+  clientSecret,
+  refreshToken,
+  fromAddress,
+  to,
+  subject,
+  text,
+  html,
+}) {
+  const oauth2Client = new OAuth2Client(clientId, clientSecret);
+  oauth2Client.setCredentials({ refresh_token: refreshToken });
+  const { token } = await oauth2Client.getAccessToken();
+
+  if (!token) {
+    throw new Error("Failed to obtain Gmail API access token.");
+  }
+
+  const boundary = `blinkmeet_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const rawMessage = [
+    `From: ${fromAddress}`,
+    `To: ${to}`,
+    `Subject: =?UTF-8?B?${Buffer.from(subject, "utf8").toString("base64")}?=`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    "Content-Type: text/plain; charset=UTF-8",
+    "",
+    text || "",
+    "",
+    `--${boundary}`,
+    "Content-Type: text/html; charset=UTF-8",
+    "",
+    html || text || "",
+    "",
+    `--${boundary}--`,
+  ].join("\r\n");
+
+  const encodedMessage = Buffer.from(rawMessage, "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  const res = await fetch(
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ raw: encodedMessage }),
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error?.message || `Gmail API error (${res.status})`);
+  }
+
+  return data.id || "gmail-api-accepted";
+}
+
 async function sendViaBrevo({ apiKey, fromEmail, to, subject, text, html }) {
   const res = await fetch("https://api.brevo.com/v3/smtp/email", {
     method: "POST",
@@ -195,8 +262,18 @@ export async function sendMail({ to, subject, text, html }) {
 
   const brevoApiKey = process.env.BREVO_API_KEY?.trim();
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  const gmailRefreshToken = process.env.GMAIL_REFRESH_TOKEN?.trim();
+  const gmailClientId = (
+    process.env.GMAIL_CLIENT_ID || process.env.GOOGLE_CLIENT_ID
+  )?.trim();
+  const gmailClientSecret = (
+    process.env.GMAIL_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET
+  )?.trim();
+  const gmailApiConfigured = Boolean(
+    gmailRefreshToken && gmailClientId && gmailClientSecret
+  );
 
-  if (!brevoApiKey && !resendApiKey && (!from || !smtpUser)) {
+  if (!gmailApiConfigured && !brevoApiKey && !resendApiKey && (!from || !smtpUser)) {
     console.error("BlinkMeet email skipped: SMTP_USER or SMTP_FROM is missing.");
     return {
       delivered: false,
@@ -224,6 +301,21 @@ export async function sendMail({ to, subject, text, html }) {
     : `BlinkMeet <${fromEmail}>`;
 
   try {
+    if (gmailApiConfigured) {
+      const messageId = await sendViaGmailApi({
+        clientId: gmailClientId,
+        clientSecret: gmailClientSecret,
+        refreshToken: gmailRefreshToken,
+        fromAddress,
+        to,
+        subject,
+        text,
+        html,
+      });
+      console.log(`BlinkMeet email accepted by Gmail API for: ${to}`);
+      return { delivered: true, mode: "gmail-api", messageId };
+    }
+
     if (brevoApiKey) {
       const messageId = await sendViaBrevo({
         apiKey: brevoApiKey,
