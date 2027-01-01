@@ -22,7 +22,9 @@ export function getGoogleOAuthConfig() {
   const clientSecret = String(process.env.GOOGLE_CLIENT_SECRET || "").trim();
   const callbackUrl = String(process.env.GOOGLE_CALLBACK_URL || "").trim();
   const frontendUrl = String(
-    process.env.FRONTEND_URL || "http://localhost:5173"
+    process.env.FRONTEND_URL ||
+      process.env.CLIENT_URL ||
+      "http://localhost:5173"
   )
     .trim()
     .replace(/\/+$/, "");
