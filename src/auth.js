@@ -74,6 +74,20 @@ export function verifyToken(token) {
 }
 
 /**
+ * Signs a short-lived JWT used for OAuth state CSRF validation.
+ */
+export function signOAuthStateToken(payload) {
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: "10m" });
+}
+
+/**
+ * Verifies an OAuth state JWT.
+ */
+export function verifyOAuthStateToken(token) {
+  return jwt.verify(token, JWT_SECRET);
+}
+
+/**
  * Checks whether the request has a valid authenticated user.
  */
 export async function requireAuth(req, res, next) {

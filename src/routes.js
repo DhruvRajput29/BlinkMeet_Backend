@@ -20,6 +20,17 @@ import {
   sendVerificationEmail,
   sendPasswordResetEmail,
 } from "./utils/mailer.js";
+import {
+  OAUTH_STATE_COOKIE,
+  buildGoogleAuthUrl,
+  consumeOAuthHandoffCode,
+  createOAuthState,
+  getGoogleOAuthConfig,
+  issueOAuthHandoffCode,
+  parseCookies,
+  verifyGoogleAuthCode,
+  verifyOAuthState,
+} from "./config/googleOAuth.js";
 import User from "./models/User.js";
 import Setting from "./models/Setting.js";
 import Activity from "./models/Activity.js";
@@ -244,11 +255,9 @@ export function createRouter() {
   // ==================== Authentication ====================
 
   router.get("/auth/config", (_req, res) => {
-    const googleClientId = process.env.GOOGLE_CLIENT_ID || null;
+    const { configured } = getGoogleOAuthConfig();
     res.json({
-      googleClientId,
-      googleDevFallback:
-        !googleClientId && process.env.NODE_ENV !== "production",
+      googleEnabled: configured,
     });
   });
 
@@ -795,11 +804,314 @@ export function createRouter() {
     })
   );
 
-  router.post("/auth/google", (_req, res) => {
-    return res.status(503).json({
-      error: "Google sign-in is currently unavailable.",
-    });
-  });
+  router.get(
+    "/auth/google",
+    asyncHandler(async (req, res) => {
+      const config = getGoogleOAuthConfig();
+
+      if (!config.configured) {
+        return res.redirect(
+          `${config.frontendUrl}/login?oauth_error=not_configured`
+        );
+      }
+
+      const { state, nonce } = createOAuthState(req.query.next);
+
+      res.cookie(OAUTH_STATE_COOKIE, nonce, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        maxAge: 10 * 60 * 1000,
+        path: "/api/auth/google",
+      });
+
+      return res.redirect(buildGoogleAuthUrl(state));
+    })
+  );
+
+  router.get(
+    "/auth/google/callback",
+    asyncHandler(async (req, res) => {
+      const config = getGoogleOAuthConfig();
+      const redirectError = (code) => {
+        res.clearCookie(OAUTH_STATE_COOKIE, {
+          httpOnly: true,
+          sameSite: "lax",
+          secure: process.env.NODE_ENV === "production",
+          path: "/api/auth/google",
+        });
+        return res.redirect(
+          `${config.frontendUrl}/login?oauth_error=${encodeURIComponent(code)}`
+        );
+      };
+
+      if (!config.configured) {
+        return redirectError("not_configured");
+      }
+
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieNonce = cookies[OAUTH_STATE_COOKIE];
+
+      if (req.query.error) {
+        const cancelled = req.query.error === "access_denied";
+        await recordActivity(req, {
+          action: cancelled ? "GOOGLE_OAUTH_CANCELLED" : "GOOGLE_OAUTH_FAILED",
+          category: "authentication",
+          description: cancelled
+            ? "User cancelled Google OAuth authorization."
+            : "Google OAuth returned an authorization error.",
+          status: "failed",
+        });
+        return redirectError(cancelled ? "cancelled" : "oauth_failed");
+      }
+
+      let stateData;
+      try {
+        stateData = verifyOAuthState(req.query.state, cookieNonce);
+      } catch (_err) {
+        await recordActivity(req, {
+          action: "GOOGLE_OAUTH_INVALID_STATE",
+          category: "security",
+          description:
+            "Google OAuth callback rejected due to invalid or missing CSRF state.",
+          status: "failed",
+        });
+        return redirectError("invalid_state");
+      }
+
+      const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+      if (!code) {
+        return redirectError("missing_code");
+      }
+
+      let googleProfile;
+      try {
+        googleProfile = await verifyGoogleAuthCode(code);
+      } catch (err) {
+        if (err?.code === "EMAIL_NOT_VERIFIED") {
+          await recordActivity(req, {
+            action: "GOOGLE_OAUTH_UNVERIFIED_EMAIL",
+            category: "security",
+            description:
+              "Google OAuth rejected because the Google email is not verified.",
+            status: "failed",
+          });
+          return redirectError("email_not_verified");
+        }
+
+        console.error("Google OAuth verification failed:", err.message);
+        await recordActivity(req, {
+          action: "GOOGLE_OAUTH_TOKEN_ERROR",
+          category: "authentication",
+          description: "Failed to verify Google OAuth authorization code.",
+          status: "failed",
+        });
+        return redirectError("oauth_failed");
+      }
+
+      const { googleId, email, name, picture } = googleProfile;
+
+      let user = await User.findOne({ googleId })
+        .select("+googleId +passwordHash")
+        .lean();
+
+      if (!user) {
+        user = await User.findOne({ email })
+          .select("+googleId +passwordHash")
+          .lean();
+      }
+
+      let activeUser = null;
+
+      if (user) {
+        if (user.role === "admin") {
+          return redirectError("admin_blocked");
+        }
+
+        if (user.status !== "active") {
+          await recordActivity(req, {
+            actorId: user.id,
+            actorName: user.name,
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: "LOGIN_BLOCKED",
+            category: "authentication",
+            description: `Google login blocked because account is ${user.status}.`,
+            status: "blocked",
+          });
+          return redirectError("account_inactive");
+        }
+
+        if (user.googleId && user.googleId !== googleId) {
+          await recordActivity(req, {
+            actorId: user.id,
+            actorName: user.name,
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: "GOOGLE_ACCOUNT_MISMATCH",
+            category: "security",
+            description:
+              "Blocked Google login because email is linked to a different Google account.",
+            status: "blocked",
+          });
+          return redirectError("google_mismatch");
+        }
+
+        // Never auto-link an existing email/password account without ownership verification.
+        if (!user.googleId && user.passwordHash) {
+          await recordActivity(req, {
+            actorId: user.id,
+            actorName: user.name,
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: "GOOGLE_ACCOUNT_LINK_BLOCKED",
+            category: "security",
+            description:
+              "Blocked automatic linking of Google OAuth to an existing password account.",
+            targetUserId: user.id,
+            targetUserName: user.name,
+            status: "blocked",
+          });
+          return redirectError("account_exists_password");
+        }
+
+        const updates = {
+          emailVerified: true,
+        };
+
+        if (!user.googleId) {
+          updates.googleId = googleId;
+        }
+        if (!user.avatarUrl && picture) {
+          updates.avatarUrl = picture;
+        }
+        if (!user.name && name) {
+          updates.name = name;
+        }
+
+        activeUser = await User.findOneAndUpdate(
+          { id: user.id },
+          { $set: updates },
+          { returnDocument: "after" }
+        ).lean();
+
+        await recordActivity(req, {
+          actorId: activeUser.id,
+          actorName: activeUser.name,
+          actorEmail: activeUser.email,
+          actorRole: activeUser.role,
+          action: "USER_LOGIN",
+          category: "authentication",
+          description: `${activeUser.name} signed in with Google.`,
+          metadata: { provider: "google_oauth2" },
+        });
+      } else {
+        const settings = await getPlatformSettings();
+        if (!settings.allowNewRegistrations) {
+          return redirectError("registrations_paused");
+        }
+
+        const palette = [
+          "#3b2d7d",
+          "#4f46e5",
+          "#0d9488",
+          "#2563eb",
+          "#7c3aed",
+        ];
+
+        activeUser = await User.create({
+          id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+          friendCode: await generateUniqueFriendCode(),
+          name,
+          email,
+          googleId,
+          authProvider: "google",
+          passwordHash: null,
+          emailVerified: true,
+          role: "user",
+          status: "active",
+          isDemo: false,
+          country: "",
+          city: "",
+          avatarColor: palette[Math.floor(Math.random() * palette.length)],
+          avatarUrl: picture,
+          bio: "",
+          preferences: {
+            topic: "Any",
+            showOnlineStatus: true,
+            allowTypingIndicator: true,
+          },
+          blockedUsers: [],
+          createdAt: now(),
+        });
+
+        await createNotification({
+          userId: activeUser.id,
+          type: "system",
+          title: "Welcome to BlinkMeet",
+          body: "You signed in with Google! Update your location in Profile or start chatting right away.",
+          link: "/talk-to-strangers",
+        });
+
+        await recordActivity(req, {
+          actorId: activeUser.id,
+          actorName: activeUser.name,
+          actorEmail: activeUser.email,
+          actorRole: activeUser.role,
+          action: "USER_REGISTERED",
+          category: "authentication",
+          description: `${activeUser.name} registered with Google.`,
+          targetUserId: activeUser.id,
+          targetUserName: activeUser.name,
+          metadata: {
+            registrationMethod: "google_oauth2",
+            friendCode: activeUser.friendCode,
+          },
+        });
+      }
+
+      const handoffCode = issueOAuthHandoffCode(activeUser.id, stateData.next);
+
+      res.clearCookie(OAUTH_STATE_COOKIE, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+        path: "/api/auth/google",
+      });
+
+      return res.redirect(
+        `${config.frontendUrl}/auth/google/callback#code=${encodeURIComponent(handoffCode)}`
+      );
+    })
+  );
+
+  router.post(
+    "/auth/google/exchange",
+    asyncHandler(async (req, res) => {
+      const code =
+        typeof req.body?.code === "string" ? req.body.code.trim() : "";
+      const handoff = consumeOAuthHandoffCode(code);
+
+      if (!handoff) {
+        return res.status(401).json({
+          error: "Google sign-in session expired or is invalid. Please try again.",
+        });
+      }
+
+      const user = await User.findOne({ id: handoff.userId }).lean();
+      if (!user || user.status !== "active" || user.role === "admin") {
+        return res.status(403).json({
+          error: "This account cannot sign in with Google.",
+        });
+      }
+
+      return res.json({
+        token: signToken(user),
+        user: sanitizeUser(user),
+        next: handoff.next,
+      });
+    })
+  );
 
   // ==================== Login ====================
 
