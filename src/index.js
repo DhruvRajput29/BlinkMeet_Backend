@@ -12,6 +12,7 @@ import { Server } from "socket.io";
 import { createRouter } from "./routes.js";
 import { initSocket } from "./socket.js";
 import { connectDB } from "./config/database.js";
+import { ensureDemoAccounts } from "./config/seedDemoAccounts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 4000;
@@ -61,6 +62,7 @@ initSocket(io);
 async function startServer() {
   try {
     await connectDB();
+    await ensureDemoAccounts();
 
     server.listen(PORT, () => {
       console.log(`BlinkMeet server listening on http://localhost:${PORT}`);
