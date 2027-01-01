@@ -357,6 +357,14 @@ export function createRouter() {
       });
 
       if (!mailResult.delivered) {
+        await EmailVerification.deleteOne({ email: cleanEmail });
+
+        if (mailResult.reason === "EMAIL_NOT_FOUND") {
+          return res.status(400).json({
+            error: "Email does not exist. Please enter a valid email address.",
+          });
+        }
+
         return res.status(502).json({
           error: "We could not send the email. Please try again later.",
         });
@@ -1210,22 +1218,23 @@ export function createRouter() {
 
       const user = await User.findOne({ email: cleanEmail }).lean();
 
-      const genericResponse = {
-        message:
-          "If an eligible account exists for that email, a reset code has been sent.",
-      };
+      if (!user || !isActiveUser(user)) {
+        return res.status(404).json({
+          error: "Email does not exist.",
+        });
+      }
 
-      if (
-        !user ||
-        !isActiveUser(user) ||
-        isDemoAccount(user)
-      ) {
-        return res.json(genericResponse);
+      if (isDemoAccount(user)) {
+        return res.status(403).json(
+          demoAccountError("reset their password")
+        );
       }
 
       const previous = await ResetToken.findOne({ email: cleanEmail }).lean();
       if (previous && Date.now() - new Date(previous.createdAt).getTime() < 60_000) {
-        return res.json(genericResponse);
+        return res.status(429).json({
+          error: "Please wait 60 seconds before asking for a new code.",
+        });
       }
 
       const code = crypto.randomInt(100000, 1000000).toString();
@@ -1252,15 +1261,29 @@ export function createRouter() {
         actorRole: user.role,
         action: "PASSWORD_RESET_REQUESTED",
         category: "authentication",
-        description: "A password reset code was requested.",
+        description: mailResult.delivered
+          ? "A password reset code was sent."
+          : "Password reset email delivery failed.",
+        status: mailResult.delivered ? "success" : "failed",
       });
 
       if (!mailResult.delivered) {
-        console.error("Password reset email could not be sent.");
+        await ResetToken.deleteOne({ email: cleanEmail });
+
+        if (mailResult.reason === "EMAIL_NOT_FOUND") {
+          return res.status(404).json({
+            error: "Email does not exist.",
+          });
+        }
+
+        return res.status(502).json({
+          error: "We could not send the reset email. Please try again later.",
+        });
       }
 
-      // Same reply whether or not the account exists.
-      return res.json(genericResponse);
+      return res.json({
+        message: "A 6-digit password reset code has been sent to your email.",
+      });
     })
   );
 

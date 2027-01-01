@@ -1,4 +1,5 @@
 
+import dns from "node:dns/promises";
 import nodemailer from "nodemailer";
 
 let cachedTransporter = null;
@@ -85,6 +86,45 @@ function getTransporter() {
   return cachedTransporter;
 }
 
+async function hasValidMailDomain(email) {
+  const domain = String(email || "").split("@")[1]?.trim();
+  if (!domain) return false;
+
+  try {
+    const mxRecords = await Promise.race([
+      dns.resolveMx(domain),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("DNS timeout")), 4000)
+      ),
+    ]);
+    return Array.isArray(mxRecords) && mxRecords.length > 0;
+  } catch (err) {
+    // Only fail hard when DNS explicitly reports the domain/MX does not exist.
+    if (
+      err?.code === "ENOTFOUND" ||
+      err?.code === "ENODATA" ||
+      err?.code === "EREFUSED"
+    ) {
+      return false;
+    }
+    return true;
+  }
+}
+
+function isUndeliverableSmtpError(error) {
+  const code = error?.responseCode;
+  const msg = String(error?.message || "");
+  return (
+    code === 550 ||
+    code === 551 ||
+    code === 553 ||
+    error?.code === "EENVELOPE" ||
+    /user unknown|no such user|does not exist|recipient address rejected|invalid recipient/i.test(
+      msg
+    )
+  );
+}
+
 export async function sendMail({ to, subject, text, html }) {
   if (!to || !subject || (!text && !html)) {
     return {
@@ -110,6 +150,16 @@ export async function sendMail({ to, subject, text, html }) {
     };
   }
 
+  const domainHasMx = await hasValidMailDomain(to);
+  if (!domainHasMx) {
+    return {
+      delivered: false,
+      mode: "smtp",
+      reason: "EMAIL_NOT_FOUND",
+      error: "Email does not exist.",
+    };
+  }
+
   const fromAddress = from.includes("<") ? from : `BlinkMeet <${from}>`;
 
   try {
@@ -126,14 +176,18 @@ export async function sendMail({ to, subject, text, html }) {
     const accepted = Array.isArray(info.accepted)
       ? info.accepted.length > 0
       : Boolean(info.accepted);
+    const rejected = Array.isArray(info.rejected) && info.rejected.length > 0;
 
-    if (!accepted) {
+    if (!accepted || rejected) {
       console.error("SMTP did not accept the email.");
 
       return {
         delivered: false,
         mode: "smtp",
-        error: "The email provider did not accept the message.",
+        reason: rejected ? "EMAIL_NOT_FOUND" : undefined,
+        error: rejected
+          ? "Email does not exist."
+          : "The email provider did not accept the message.",
       };
     }
 
@@ -150,7 +204,10 @@ export async function sendMail({ to, subject, text, html }) {
     return {
       delivered: false,
       mode: "smtp",
-      error: error.message,
+      reason: isUndeliverableSmtpError(error) ? "EMAIL_NOT_FOUND" : undefined,
+      error: isUndeliverableSmtpError(error)
+        ? "Email does not exist."
+        : error.message,
     };
   }
 }
