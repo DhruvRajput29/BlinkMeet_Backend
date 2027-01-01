@@ -125,6 +125,57 @@ function isUndeliverableSmtpError(error) {
   );
 }
 
+async function sendViaBrevo({ apiKey, fromEmail, to, subject, text, html }) {
+  const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST",
+    headers: {
+      "api-key": apiKey,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      sender: { name: "BlinkMeet", email: fromEmail },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+      textContent: text,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.message || `Brevo API error (${res.status})`);
+  }
+
+  return data.messageId || "brevo-accepted";
+}
+
+async function sendViaResend({ apiKey, fromAddress, to, subject, text, html }) {
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: fromAddress,
+      to: [to],
+      subject,
+      html,
+      text,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.message || `Resend API error (${res.status})`);
+  }
+
+  return data.id || "resend-accepted";
+}
+
 export async function sendMail({ to, subject, text, html }) {
   if (!to || !subject || (!text && !html)) {
     return {
@@ -142,7 +193,11 @@ export async function sendMail({ to, subject, text, html }) {
     process.env.SMTP_USER?.trim() ||
     process.env.EMAIL_USER?.trim();
 
-  if (!from || !smtpUser) {
+  const brevoApiKey = process.env.BREVO_API_KEY?.trim();
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+
+  if (!brevoApiKey && !resendApiKey && (!from || !smtpUser)) {
+    console.error("BlinkMeet email skipped: SMTP_USER or SMTP_FROM is missing.");
     return {
       delivered: false,
       mode: "smtp",
@@ -160,9 +215,41 @@ export async function sendMail({ to, subject, text, html }) {
     };
   }
 
-  const fromAddress = from.includes("<") ? from : `BlinkMeet <${from}>`;
+  const fromEmailMatch = String(from || smtpUser || "").match(/<([^>]+)>/);
+  const fromEmail = (fromEmailMatch ? fromEmailMatch[1] : from || smtpUser || "").trim();
+  const fromAddress = from
+    ? from.includes("<")
+      ? from
+      : `BlinkMeet <${from}>`
+    : `BlinkMeet <${fromEmail}>`;
 
   try {
+    if (brevoApiKey) {
+      const messageId = await sendViaBrevo({
+        apiKey: brevoApiKey,
+        fromEmail,
+        to,
+        subject,
+        text,
+        html,
+      });
+      console.log(`BlinkMeet email accepted by Brevo for: ${to}`);
+      return { delivered: true, mode: "brevo", messageId };
+    }
+
+    if (resendApiKey) {
+      const messageId = await sendViaResend({
+        apiKey: resendApiKey,
+        fromAddress,
+        to,
+        subject,
+        text,
+        html,
+      });
+      console.log(`BlinkMeet email accepted by Resend for: ${to}`);
+      return { delivered: true, mode: "resend", messageId };
+    }
+
     const transporter = getTransporter();
 
     const info = await transporter.sendMail({
